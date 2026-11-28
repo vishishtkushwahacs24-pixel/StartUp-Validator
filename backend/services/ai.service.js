@@ -11,14 +11,71 @@ const AGENT_PROMPTS = {
   specialist: `You are the Industry Specialist on a startup review panel. Evaluate current market dynamics, technological tailwinds, and competitive signals. Write 100-150 words, plain prose, no headers or bullet points.`,
 };
 
+/**
+ * Safely cleans backticks/markdown formatting and converts raw string to JSON
+ */
+function parseJsonResponse(rawText) {
+  if (!rawText) {
+    throw new Error("Gemini response was empty.");
+  }
+
+  // 1. Remove markdown backticks (```json ... ```)
+  let cleaned = rawText
+    .replace(/```json/gi, "")
+    .replace(/```/gi, "")
+    .trim();
+
+  // 2. Extract strictly  JSON string
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+
+  if (firstBrace !== -1 && lastBrace !== -1) {
+    cleaned = cleaned.substring(firstBrace, lastBrace + 1);
+  }
+
+  // 3. Parse clean string into JSON
+  return JSON.parse(cleaned);
+}
+
+// Gives up after a few seconds instead of waiting for a busy server
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("Timed out")), ms),
+    ),
+  ]);
+}
+
+// Tries the newest model first, then an older one if it is busy
+async function callGemini(prompt) {
+  const models = ["gemini-3.8-flash", "gemini-3.7-flash"];
+  for (const model of models) {
+    try {
+      return await googleAi.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          thinkingConfig: { thinkingLevel: "low" },
+        },
+      });
+    } catch (err) {
+      console.error(`[Gemini ${model} failed]:`, err.message);
+    }
+  }
+  throw new Error("Gemini is busy right now. Please try again.");
+}
+
 async function evaluateIdea({ title, description, targetAudience }) {
+  const startTime = Date.now();
   const ideaContext = `Startup Title: ${title}\nDescription: ${description}\nTarget Audience:${targetAudience || "General"}`;
 
   try {
-    // Step 1: Execute Groq persona calls concurrently using an active model
     const [pragmatistRes, contrarianRes, specialistRes] = await Promise.all([
       groq.chat.completions.create({
         model: "openai/gpt-oss-20b",
+        reasoning_effort: "low",
         messages: [
           { role: "system", content: AGENT_PROMPTS.pragmatist },
           { role: "user", content: ideaContext },
@@ -26,6 +83,7 @@ async function evaluateIdea({ title, description, targetAudience }) {
       }),
       groq.chat.completions.create({
         model: "openai/gpt-oss-20b",
+        reasoning_effort: "low",
         messages: [
           { role: "system", content: AGENT_PROMPTS.contrarian },
           { role: "user", content: ideaContext },
@@ -33,6 +91,7 @@ async function evaluateIdea({ title, description, targetAudience }) {
       }),
       groq.chat.completions.create({
         model: "openai/gpt-oss-20b",
+        reasoning_effort: "low",
         messages: [
           { role: "system", content: AGENT_PROMPTS.specialist },
           { role: "user", content: ideaContext },
@@ -49,6 +108,9 @@ async function evaluateIdea({ title, description, targetAudience }) {
     const specialistOutput =
       specialistRes.choices[0]?.message?.content?.trim() ||
       "Analysis unavailable.";
+    console.log(
+      `[Timing]: Groq finished at ${(Date.now() - startTime) / 1000}s`,
+    );
 
     // Step 2: Gemini JSON synthesis prompt
     const synthesisPrompt = `
@@ -62,19 +124,36 @@ async function evaluateIdea({ title, description, targetAudience }) {
       Each value must be 2-4 punchy, specific sentences grounded in the analyst notes.
     `;
 
-    const geminiResponse = await googleAi.models.generateContent({
-      model: "gemini-3.6-flash",
-      contents: synthesisPrompt,
-    });
-
-    const rawText = geminiResponse.text || "";
-    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-
-    if (!jsonMatch) {
-      throw new Error("Gemini response did not contain a valid JSON object.");
+    let rawText;
+    try {
+      const geminiResponse = await withTimeout(
+        callGemini(synthesisPrompt),
+        8000,
+      );
+      rawText = geminiResponse.text || "";
+    } catch (geminiError) {
+      // Gemini is busy, so Groq writes the final briefing instead
+      console.log("[Fallback]: Gemini busy, using Groq for the final briefing");
+      const fallbackRes = await groq.chat.completions.create({
+        model: "openai/gpt-oss-20b",
+        reasoning_effort: "low",
+        messages: [{ role: "user", content: synthesisPrompt }],
+      });
+      rawText = fallbackRes.choices[0]?.message?.content || "";
     }
+    const parsed = parseJsonResponse(rawText);
 
-    const parsedSynthesis = JSON.parse(jsonMatch[0]);
+    // Groq sometimes returns a list of sentences; MongoDB needs one string
+    const toText = (value) =>
+      Array.isArray(value) ? value.join(" ") : String(value ?? "");
+
+    const parsedSynthesis = {
+      bearCase: toText(parsed.bearCase),
+      asymmetricUpside: toText(parsed.asymmetricUpside),
+      catalyst: toText(parsed.catalyst),
+    };
+
+    console.log(`[Timing]: total ${(Date.now() - startTime) / 1000}s`); // for dk sir
 
     return {
       rawPersonaOutputs: {

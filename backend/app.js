@@ -1,17 +1,21 @@
 const express = require("express");
+const path = require("path");
+const config = require("./config/env.config"); // loads .env first
+const connectDB = require("./config/db");
 const validatorRoutes = require("./routes/validator.routes");
 
 const app = express();
-
 app.use(express.json());
 
-app.use(express.static('../frontend'));
+// Serve the frontend folder (this was "public" before)
+app.use(express.static(path.join(__dirname, "..", "frontend")));
 
-
-// Mount router so /validate becomes /api/validate
+// /validate becomes /api/validate, /history becomes /api/history
 app.use("/api", validatorRoutes);
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () =>
-  console.log(`[Server]: Running on http://localhost:${PORT}`),
-);
+// Start the server only after the database is connected
+connectDB().then(() => {
+  app.listen(config.port, () =>
+    console.log(`[Server]: Running on http://localhost:${config.port}`),
+  );
+});
